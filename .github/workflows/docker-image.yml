@@ -1,0 +1,206 @@
+name: Docker image
+
+# 由 SnowLuma 的 release.yml / dev-build.yml 跨仓库 dispatch，也可手动触发。
+# 只做“取包 → 建镜像 → 推送”，不在这里跑业务构建。
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: '完整镜像名（含 registry），如 ghcr.io/xueyuanpang-google/snowluma'
+        required: true
+        type: string
+      tag:
+        description: '主标签：正式版用版本号，dev 用 dev'
+        required: true
+        type: string
+      push:
+        description: '推送镜像'
+        required: false
+        default: 'true'
+        type: string
+      platforms:
+        description: '逗号分隔的平台列表'
+        required: false
+        default: 'linux/amd64,linux/arm64'
+        type: string
+      also_latest:
+        description: '同时打 :latest'
+        required: false
+        default: 'true'
+        type: string
+      snowluma_tag:
+        description: '来源 release 的 tag（正式版路径）'
+        required: false
+        default: ''
+        type: string
+      snowluma_repository:
+        description: '来源仓库 owner/repo'
+        required: true
+        type: string
+      artifact_run_id:
+        description: '来源运行 id（dev 路径，取该次 lite 产物）'
+        required: false
+        default: ''
+        type: string
+      sha_tag:
+        description: '不可变副标签（dev 路径），如 dev-<12位sha>'
+        required: false
+        default: ''
+        type: string
+      ghcr_image:
+        description: '额外推送到 GHCR 的镜像名（可空）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+  actions: read
+
+concurrency:
+  group: docker-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      dev: ${{ steps.plan.outputs.dev }}
+    steps:
+      - name: 展开平台矩阵
+        id: plan
+        run: |
+          set -euo pipefail
+          entries=''
+          IFS=',' read -ra list <<< '${{ inputs.platforms }}'
+          for raw in "${list[@]}"; do
+            platform="$(echo "${raw}" | xargs)"
+            [[ -z "${platform}" ]] && continue
+            case "${platform}" in
+              linux/amd64) arch=x64 ;;
+              linux/arm64) arch=arm64 ;;
+              *) echo "::error::不支持的平台 ${platform}"; exit 1 ;;
+            esac
+            [[ -n "${entries}" ]] && entries="${entries},"
+            entries="${entries}{\"platform\":\"${platform}\",\"arch\":\"${arch}\"}"
+          done
+          if [[ -z "${entries}" ]]; then
+            echo '::error::平台列表为空'
+            exit 1
+          fi
+          echo "matrix=[${entries}]" >> "$GITHUB_OUTPUT"
+          if [[ -n '${{ inputs.artifact_run_id }}' ]]; then
+            echo 'dev=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'dev=false' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: 取 dev 运行产物
+        if: needs.plan.outputs.dev == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: snowluma-dev-docker-linux-x64
+          run-id: ${{ inputs.artifact_run_id }}
+          repository: ${{ inputs.snowluma_repository }}
+          github-token: ${{ secrets.SNOWLUMA_SOURCE_TOKEN }}
+          path: ctx/download
+
+      - name: 取正式版 release 资产
+        if: needs.plan.outputs.dev == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.SNOWLUMA_SOURCE_TOKEN }}
+          REPO: ${{ inputs.snowluma_repository }}
+          TAG: ${{ inputs.snowluma_tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          asset="SnowLuma-${TAG}-linux-${ARCH}-lite.tar.gz"
+          mkdir -p ctx/download
+          gh release download "${TAG}" -R "${REPO}" -p "${asset}" -D ctx/download --clobber
+          test -s "ctx/download/${asset}"
+
+      - name: 解包为构建上下文
+        run: |
+          set -euo pipefail
+          mkdir -p ctx/snowluma
+          tarball="$(find ctx/download -name '*.tar.gz' -type f | head -n1)"
+          test -n "${tarball}"
+          tar -xzf "${tarball}" -C ctx/snowluma
+          test -f ctx/snowluma/index.mjs
+          test -f ctx/snowluma/launcher.sh
+          # 完整包自带 node；lite 不应该带，带了就删掉以便镜像用自带的 node。
+          if [[ -x ctx/snowluma/node ]]; then rm -f ctx/snowluma/node; fi
+          rm -rf ctx/download
+
+      - name: 组装标签
+        id: tags
+        run: |
+          set -euo pipefail
+          refs=""
+          add() { refs="${refs}${1}"$'\n'; }
+          image='${{ inputs.image }}'
+          add "${image}:${{ inputs.tag }}"
+          if [[ -n '${{ inputs.sha_tag }}' ]]; then add "${image}:${{ inputs.sha_tag }}"; fi
+          if [[ '${{ inputs.also_latest }}' == 'true' ]]; then add "${image}:latest"; fi
+          if [[ -n '${{ inputs.ghcr_image }}' ]]; then
+            add "${{ inputs.ghcr_image }}:${{ inputs.tag }}"
+            if [[ '${{ inputs.also_latest }}' == 'true' ]]; then add "${{ inputs.ghcr_image }}:latest"; fi
+          fi
+          printf 'refs<<EOF\n%sEOF\n' "${refs}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        if: ${{ inputs.push == 'true' && (contains(inputs.image, 'ghcr.io/') || inputs.ghcr_image != '') }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 登录 Docker Hub
+        if: ${{ inputs.push == 'true' && contains(inputs.image, 'docker.io/') && secrets.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
+        with:
+          context: ctx
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: ${{ inputs.push == 'true' }}
+          tags: ${{ steps.tags.outputs.refs }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.tag }}
+            org.opencontainers.image.revision=${{ inputs.sha_tag }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: 摘要
+        run: |
+          {
+            echo "### ${{ inputs.image }} ${{ matrix.platform }}"
+            echo ''
+            echo '```'
+            printf '%s' '${{ steps.tags.outputs.refs }}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
