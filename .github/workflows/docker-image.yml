@@ -173,8 +173,15 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: 检测 Docker Hub 凭据
+        id: dockerhub
+        env:
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n ${TOKEN} ]]; then echo 'has=true' >> "$GITHUB_OUTPUT"; else echo 'has=false' >> "$GITHUB_OUTPUT"; fi
+
       - name: 登录 Docker Hub
-        if: ${{ inputs.push == 'true' && contains(inputs.image, 'docker.io/') && secrets.DOCKERHUB_TOKEN != '' }}
+        if: ${{ inputs.push == 'true' && contains(inputs.image, 'docker.io/') && steps.dockerhub.outputs.has == 'true' }}
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
