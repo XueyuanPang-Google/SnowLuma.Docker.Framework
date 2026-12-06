@@ -18,7 +18,8 @@ RUN chmod +x /app/launcher.sh \
 # 无人值守部署：直接接受 EULA 与隐私政策，缺少任意一项会退回同意页。
 ENV NODE_ENV=production \
     SNOWLUMA_ACCEPT_EULA=1 \
-    SNOWLUMA_ACCEPT_PRIVACY=1
+    SNOWLUMA_ACCEPT_PRIVACY=1 \
+    SNOWLUMA_WEBUI_HOST=0.0.0.0
 
 RUN mkdir -p /app/data && chown -R snowluma:snowluma /app/data
 VOLUME ["/app/data"]
