@@ -272,15 +272,19 @@ jobs:
       - name: 冒烟测试
         if: ${{ inputs.smoke == 'true' }}
         run: |
-          set -euo pipefail
           docker run -d --name smoke -p 5099:5099 "${{ inputs.image }}:${{ inputs.tag }}"
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:5099/ >/dev/null; then echo '容器可访问'; break; fi
-            sleep 2
+          ok=no
+          for i in $(seq 1 20); do
+            if curl -fsS -o /dev/null http://127.0.0.1:5099/; then ok=yes; break; fi
+            sleep 3
           done
-          curl -fsS -o /dev/null http://127.0.0.1:5099/
-          docker logs smoke | tail -30
-          docker rm -f smoke
+          echo "--- container logs ---"
+          docker logs smoke 2>&1 | tail -40 || true
+          echo "--- port check ---"
+          docker exec smoke sh -c 'command -v ss >/dev/null && ss -ltnp || netstat -ltnp 2>/dev/null || true' || true
+          docker rm -f smoke >/dev/null 2>&1 || true
+          if [[ "${ok}" != yes ]]; then echo '::error::容器未在 5099 上响应'; exit 1; fi
+          echo '容器可访问'
 
       - name: 摘要
         run: |
