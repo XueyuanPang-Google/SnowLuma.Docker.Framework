@@ -7,7 +7,7 @@ FROM node:22-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tini ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && useradd --create-home --uid 1000 snowluma
+ && useradd --create-home --uid 1001 snowluma
 
 WORKDIR /app
 COPY snowluma/ /app/
