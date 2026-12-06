@@ -146,21 +146,74 @@ jobs:
           if [[ -x ctx/snowluma/node ]]; then rm -f ctx/snowluma/node; fi
           rm -rf ctx/download
 
-      - name: 组装标签
-        id: tags
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        if: ${{ inputs.push == 'true' && (contains(inputs.image, 'ghcr.io/') || inputs.ghcr_image != '') }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 检测 Docker Hub 凭据
+        id: dockerhub
+        env:
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n ${TOKEN} ]]; then echo 'has=true' >> "$GITHUB_OUTPUT"; else echo 'has=false' >> "$GITHUB_OUTPUT"; fi
+
+      - name: 登录 Docker Hub
+        if: ${{ inputs.push == 'true' && contains(inputs.image, 'docker.io/') && steps.dockerhub.outputs.has == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # 每个平台单独按 digest 推送，避免两个平台互相覆盖同一个 tag；
+      # 合并成多架构清单的工作交给 merge 作业。
+      - name: 构建并按 digest 推送
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ctx
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ inputs.image }},push-by-digest=true,name-canonical=true,push=${{ inputs.push == 'true' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.tag }}
+            org.opencontainers.image.revision=${{ inputs.sha_tag }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: 记录 digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
-          refs=""
-          add() { refs="${refs}${1}"$'\n'; }
-          image='${{ inputs.image }}'
-          add "${image}:${{ inputs.tag }}"
-          if [[ -n '${{ inputs.sha_tag }}' ]]; then add "${image}:${{ inputs.sha_tag }}"; fi
-          if [[ '${{ inputs.also_latest }}' == 'true' ]]; then add "${image}:latest"; fi
-          if [[ -n '${{ inputs.ghcr_image }}' ]]; then
-            add "${{ inputs.ghcr_image }}:${{ inputs.tag }}"
-            if [[ '${{ inputs.also_latest }}' == 'true' ]]; then add "${{ inputs.ghcr_image }}:latest"; fi
-          fi
-          printf 'refs<<EOF\n%sEOF\n' "${refs}" >> "$GITHUB_OUTPUT"
+          mkdir -p digests
+          echo "${DIGEST}" > "digests/${{ matrix.arch }}"
+          echo "${{ matrix.platform }} -> ${DIGEST}"
+
+      - name: 上传 digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v7
+        with:
+          path: digests
+          pattern: digest-*
 
       - name: Setup Buildx
         uses: docker/setup-buildx-action@v3
@@ -187,27 +240,34 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: 构建并推送
-        uses: docker/build-push-action@v6
-        with:
-          context: ctx
-          file: Dockerfile
-          platforms: ${{ matrix.platform }}
-          push: ${{ inputs.push == 'true' }}
-          tags: ${{ steps.tags.outputs.refs }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ inputs.tag }}
-            org.opencontainers.image.revision=${{ inputs.sha_tag }}
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: 合并为多架构清单
+        if: ${{ inputs.push == 'true' }}
+        run: |
+          set -euo pipefail
+          image='${{ inputs.image }}'
+          args=()
+          while IFS= read -r digest; do
+            [[ -z "${digest}" ]] && continue
+            args+=("${image}@${digest}")
+          done < <(find digests -type f -exec cat {} \;)
+          if [[ ${#args[@]} -eq 0 ]]; then
+            echo '::error::没有拿到任何 digest'
+            exit 1
+          fi
+          tags=(-t "${image}:${{ inputs.tag }}")
+          if [[ -n '${{ inputs.sha_tag }}' ]]; then tags+=(-t "${image}:${{ inputs.sha_tag }}"); fi
+          if [[ '${{ inputs.also_latest }}' == 'true' ]]; then tags+=(-t "${image}:latest"); fi
+          if [[ -n '${{ inputs.ghcr_image }}' ]]; then
+            tags+=(-t "${{ inputs.ghcr_image }}:${{ inputs.tag }}")
+            if [[ '${{ inputs.also_latest }}' == 'true' ]]; then tags+=(-t "${{ inputs.ghcr_image }}:latest"); fi
+          fi
+          docker buildx imagetools create "${tags[@]}" "${args[@]}"
+          docker buildx imagetools inspect "${image}:${{ inputs.tag }}"
 
       - name: 摘要
         run: |
           {
-            echo "### ${{ inputs.image }} ${{ matrix.platform }}"
+            echo "### ${{ inputs.image }}:${{ inputs.tag }}"
             echo ''
-            echo '```'
-            printf '%s' '${{ steps.tags.outputs.refs }}'
-            echo '```'
+            echo "包含平台：\`${{ inputs.platforms }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
